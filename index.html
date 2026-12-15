@@ -276,7 +276,7 @@ const GDRIVE_T = "https://docs.google.com/spreadsheets/d/1gd8kH1DktGNZfX-XrjdaSl
 const GDRIVE_F6 = "https://docs.google.com/spreadsheets/d/1jq194kTuTJYyoqEagAI23dOPABtxefHY/export?format=xlsx";
 // Single source of truth for app version. Bump this on every release —
 // footer, CACHE_KEY and the update-checker all derive from it.
-const APP_VERSION = 136;
+const APP_VERSION = 137;
 const CACHE_KEY = "tendertrack_v"+APP_VERSION;
 // Stable key for user-configured data (VEN, manual orders, pending, qty overrides).
 // NOT tied to version — survives all code updates.
@@ -1314,6 +1314,60 @@ function getDosesCanon(s){
   }
   return d;
 }
+// ── Вироби (канюлі, катетери, набори): розмір G — те саме, що доза для ліків.
+// «22G», «G 22», «22 GA», «22 G (Г)» → 22. Лише латинська G і лише 14–27, щоб не
+// чіпати грами в назвах ліків. Якщо розмір є з обох боків і різний — не матч.
+function getGauge(s){
+  const u=String(s||"").toUpperCase(),g=new Set();
+  for(const m of u.matchAll(/(?<![\dA-Z])(\d{2})\s*GA?(?![A-Z])/g))g.add(+m[1]);
+  for(const m of u.matchAll(/(?<![A-Z])G\s*(\d{2})(?![\d.,]*\d)/g))g.add(+m[1]);
+  for(const x of [...g])if(x<14||x>27)g.delete(x);
+  return g;
+}
+function gaugeOk(pG,tG){if(!pG.size||!tG.size)return true;for(const x of pG)if(tG.has(x))return true;return false}
+// Слова назви в одній транслітерації: «Вазофiкс» = «Vasofix», «Сертофікс» = «Certofix».
+function _devWords(s){
+  const TR={"А":"A","Б":"B","В":"V","Г":"G","Ґ":"G","Д":"D","Е":"E","Є":"E","Ж":"ZH","З":"S","И":"I","І":"I","Ї":"I","Й":"I","К":"K","Л":"L","М":"M","Н":"N","О":"O","П":"P","Р":"R","С":"S","Т":"T","У":"U","Ф":"F","Х":"KH","Ц":"TS","Ч":"CH","Ш":"SH","Щ":"SH","Ю":"IU","Я":"IA","Ь":"","Ъ":""};
+  const out=new Set();
+  const U=String(s||"").toUpperCase().replace(/®|™/g,"");
+  for(const w0 of U.split(/[^0-9A-ZА-ЯІЇЄҐ]+/)){
+    if(!w0)continue;
+    if(/^\d+$/.test(w0)){if(w0.length>=3)out.add(w0);continue}
+    if(w0.length<3||/^\d/.test(w0))continue;   // «22G», «9х25мм» — розміри, їх рахує getGauge
+    let w="";for(const ch of w0)w+=(TR[ch]!=null?TR[ch]:ch);
+    w=w.replace(/C(?=[EIY])/g,"S").replace(/C/g,"K").replace(/X/g,"KS").replace(/Z/g,"S").replace(/Q/g,"K").replace(/W/g,"V").replace(/Y/g,"I").replace(/([A-Z])\1+/g,"$1");
+    if(_DEV_COLOR.test(w))continue;           // колір дублює розмір G і дає хибні збіги («Mini Spike зелена»)
+    if(/[A-Z]/.test(w))out.add(w);
+  }
+  if(/(^|[^А-ЯІЇЄҐ])В\/В([^А-ЯІЇЄҐ]|$)/.test(U))out.add("VNUTRISHNOVENA"); // «в/в» = «внутрішньовенна»
+  return out;
+}
+const _DEV_COLOR=/^(SINI|SINIA|SINIE|ZELENI|ZELENA|ZELENE|ROSHEVI|ROSHEVA|ROSHEVE|ZHOVTI|ZHOVTA|ZHOVTE|SIRI|SIRIA|KHERVONI|KHERVONA|BLAKITNI|BLAKITNA|BLUE|PINK|GREN|YELOV|GRAI|ORANZHEVI|ORANZHEVA|FIOLETOVI|FIOLETOVA)$/;
+// Перевага за моделлю: серед кількох кандидатів лишаємо тих, у кого більше
+// розрізняльних слів (є не в усіх кандидатах) збігаються з назвою закупки:
+// Certofix Duo 720 → «Duo 720», а не «Mono Paed» чи «Trio 720»; Вазофікс → Vasofix, а не Introcan.
+// Лише звуження: якщо збігів немає — кандидати не змінюються.
+// Тільки для виробів: на ліках розрізняльні слова (таблетки/ампули/пачка) дають хибні звуження.
+const DEV_RE=/^(КАНЮЛ|КАТЕТЕР|НАБІР|НАБОР|КРАН|КРАНИК|ПОМП|ЕЛАСТОМЕРН)/;
+function isDeviceName(s){return DEV_RE.test(String(s||"").toUpperCase().replace(/^[^А-ЯІЇЄҐA-Z]+/,""))}
+function devModelPref(pName,matched,tenders){
+  if(!matched.length||!isDeviceName(pName))return matched;
+  const pw=_devWords(pName);
+  const tw=matched.map(i=>_devWords(tenders[i].commercial));
+  const cnt=new Map();tw.forEach(S=>S.forEach(w=>cnt.set(w,(cnt.get(w)||0)+1)));
+  // Суть виробу: слова, спільні для ВСІХ кандидатів, крім самого іменника («канюля»).
+  // Якщо закупка не має жодного з них — це інший виріб: канюля назальна чи аспіраційна
+  // ≠ канюля внутрішньовенна. Тоді не матч, позиція піде в «без угоди», а не на чужу угоду.
+  const noun=[..._devWords(String(pName).trim().split(/\s+/)[0])][0];
+  const common=[...cnt.keys()].filter(w=>cnt.get(w)===matched.length&&w!==noun&&w.length>=5&&!/^\d+$/.test(w));
+  if(common.length&&!common.some(w=>pw.has(w)))return [];
+  if(matched.length<2)return matched;
+  const sc=tw.map(S=>{let n=0;S.forEach(w=>{if(cnt.get(w)<matched.length&&pw.has(w))n++});return n});
+  const mx=Math.max(...sc);
+  if(mx<=0)return matched;
+  const keep=matched.filter((_,k)=>sc[k]===mx);
+  return keep.length<matched.length?keep:matched;
+}
 // Якщо дози визначені з ОБОХ боків і не перетинаються — не матч.
 // Виняток для комбінованих препаратів: одна доза = сумі доз іншого боку (1,2г = 1000мг+200мг).
 function dosesOk(pD,tD){
@@ -1350,6 +1404,7 @@ const results=[];
 for(const p of purchases){
 const pt=getBrand(p.name),pF=getForm(p.name),pD=getDoses(p.name),pV=getVolumes(p.name);
 const pDC=getDosesCanon(p.name);
+const pGa=getGauge(p.name);
 const bm=[];for(let i=0;i<tenders.length;i++){const t=tenders[i],tt=getBrand(t.commercial);if(!tokMatch(pt,tt))continue;if(pt.length>=2&&tt.length>=2){const s1=foldCyr(stemUk(pt[1])),s2=foldCyr(stemUk(tt[1]));if(s1.length>=4&&s2.length>=4&&s1!==s2&&!s1.startsWith(s2)&&!s2.startsWith(s1)){const h1=pt[1].split("-")[0],h2=tt[1].split("-")[0];const hs1=foldCyr(stemUk(h1)),hs2=foldCyr(stemUk(h2));if(hs1.length>=4&&hs2.length>=4){if(hs1!==hs2&&!hs1.startsWith(hs2)&&!hs2.startsWith(hs1))continue}}}if(!formsOk(pF,getForm(t.commercial)))continue;
 
 // Container check: use improved getContainer (strips accessories) with original comparison
@@ -1358,6 +1413,8 @@ if(pCont&&tCont&&pCont!==tCont)continue;
 
 // Dose gate: конфліктні концентрації (Глюкоза 5% ≠ 100 мг/мл) — не матч
 if(!dosesOk(pDC,getDosesCanon(t.commercial)))continue;
+// Розмір G виробу: 22G ≠ 20G — не матч
+if(!gaugeOk(pGa,getGauge(t.commercial)))continue;
 
 bm.push(i)}
 // Ручна прив'язка: користувач сам вказав тендерну позицію для цієї закупки — вона перемагає автоматику
@@ -1407,9 +1464,41 @@ if(matched.length>1){
   });
   if(pref.length&&pref.length<matched.length)matched=pref;
 }
+// Модель виробу (Vasofix / Introcan / Venflon, Duo / Trio, 720 / 408) — останнє звуження
+matched=devModelPref(p.name,matched,tenders);
+// Накладна прямо називає договір. Якщо його номера немає серед кандидатів, шукаємо позицію
+// в САМОМУ цьому договорі за першим словом назви (+ дозою): «Аскорбінова кислота-Дарниця»
+// у 1С = «Аскорбінова к-та-Др-н» у Галич-Полімед №475 — скорочення не дає звичайному матчу.
+if(LOT_MATCH_ON){
+  const _ls=purchaseLots[p.name]||[];
+  const _nums=[...new Set(_ls.map(l=>l.num==null?"":String(l.num).trim()).filter(Boolean))];
+  const _hasNum=i=>{const cn=_cNum(tenders[i].contract);return _nums.some(n=>_numEq(cn,n)||_numEqLoose(cn,n))};
+  if(_nums.length&&!matched.some(_hasNum)){
+    const _r=[];
+    for(let i=0;i<tenders.length;i++){
+      if(!_hasNum(i))continue;
+      const t=tenders[i],tt=getBrand(t.commercial);
+      if(!pt.length||!tt.length||!tokMatch(pt.slice(0,1),tt.slice(0,1)))continue;
+      if(!dosesOk(pDC,getDosesCanon(t.commercial)))continue;
+      if(!gaugeOk(pGa,getGauge(t.commercial)))continue;
+      if(!formsOk(pF,getForm(t.commercial)))continue;
+      _r.push(i);
+    }
+    if(_r.length)matched=_r;
+  }
+}
 }
 const pu=p.unit.toLowerCase().trim().replace(/\.+$/,"");
 let allTI=matched.map(i=>{const t=tenders[i];let tu=(t.unit||"").toLowerCase().trim().replace(/\.+$/,""),tuC=tu;const inn=tu.match(/\((\w+)\)/);if(inn)tuC=inn[1];let cq=t.qty,pk=1;if(SINGLE_U.has(pu)&&PACK_U.has(tuC)&&!T_SINGLE.has(tuC)){const pkP=extractPk(p.name),pkT=extractPk(t.commercial);if(pkP>1)pk=pkP;else if(pkT>1)pk=pkT;if(pk>1000)pk=1;if(pk>1)cq=t.qty*pk}return{s:t.supplier,c:t.contract,cn:t.commercial.slice(0,200),mn:t.mnn.slice(0,100),tu:t.unit,tq:t.qty,cq,pk,p:t.price}});
+// Строго за номером договору: якщо КОЖНА партія має номер у накладній і жоден не збігся
+// з угодами-кандидатами — це закупівля поза цими угодами (старий договір, інший тендер).
+// Раніше її все одно списувало каскадом на схожу позицію: свіжий Форамед №022 показував
+// «вибрано» з накладних за №76 і 36-ЛВ. Тепер — «Без угоди», угоди лишаються невибраними.
+// Ручна прив'язка (_forced) — свідома дія, її не чіпаємо. Партії без номера — каскад, як і було.
+if(!_forced&&allTI.length&&LOT_MATCH_ON){
+  const _ls=purchaseLots[p.name]||[];
+  if(_ls.length&&_ls.every(l=>l.num!=null&&String(l.num).trim()!=="")&&!_ls.some(l=>lotTender(l,allTI)))allTI=[];
+}
 const uSup=[...new Set(allTI.map(t=>t.s))];const isMulti=uSup.length>1;
 // Фактичний розподіл спожитого по договорах — з партій 1С (номер угоди в накладній).
 // Замінює каскад «заповнюємо старіший договір першим», який був лише припущенням.
@@ -2109,6 +2198,8 @@ d.t.forEach(t=>{
   if(t.p!=null)h+=`<div class="row"><span>Ціна:</span><span>${fmt(t.p)} грн</span></div>`;
   h+=`</div>`
 });
+if(!ht){const _nc=[...new Set((purchaseLots[d.n]||[]).filter(l=>l.num!=null).map(l=>"№"+l.num+(l.cdate?" від "+l.cdate:"")))];
+if(_nc.length)h+=`<div style="margin-top:6px;padding:6px 8px;background:rgba(251,191,36,.08);border-left:3px solid #fbbf24;border-radius:6px;font-size:11px;color:#fcd34d">🧾 У накладних договір ${esc(_nc.join(", "))} — у файлі тендерів його для цієї позиції немає (старий договір, інший тендер або номер у листі записано інакше).</div>`;}
 if(!ht)h+=`<div style="padding:8px 0;font-size:13px;color:var(--muted)">Без тендерної угоди</div><button class="sort-btn" style="width:100%;padding:8px;font-size:12px;color:var(--accent);border-color:rgba(34,197,94,.4)" onclick="event.stopPropagation();openLinkDialog(${idx})">🔗 Прив'язати до угоди</button>`;
 if(ht&&ordersManualLink[d.n])h+=`<div style="display:flex;align-items:center;gap:8px;margin-top:6px"><span style="font-size:11px;color:var(--accent)">🔗 Прив'язано вручну</span><button class="sort-btn" style="font-size:10px;color:var(--danger)" onclick="event.stopPropagation();unlinkManual(${idx})">✕ Відв'язати</button></div>`;
 // Перепризначення угоди для позицій, які матчер прив'язав не туди
@@ -5040,7 +5131,24 @@ function lotTender(lot,tenders){
     const pr=byNum.filter(t=>t.p>0);
     if(pr.length){pr.sort((a,b)=>Math.abs(Math.log(_tPriceUnit(a)/up))-Math.abs(Math.log(_tPriceUnit(b)/up)));return pr[0]}
   }}
-  return byNum.length?byNum[0]:null;
+  if(byNum.length)return byNum[0];
+  return _lotTypoTender(lot,tenders);
+}
+// Описка в номері договору: номер у листі відрізняється від накладної РІВНО одним знаком
+// (Кітруда 2696 / 3696, Брилінта 71 / 41) і ціна одиниці збігається в межах 1,5%.
+// Обидві умови разом — інакше це справді інший договір (Бетайод 4П 89: ціна 129 vs 97).
+function _lotTypoTender(lot,tenders){
+  if(!lot||lot.num==null)return null;
+  const up=_lotUnitPrice(lot);if(!up)return null;
+  const a=String(lot.num).trim().toUpperCase();
+  const one=(x,y)=>{if(x.length!==y.length||!x.length)return false;let d=0;for(let i=0;i<x.length;i++)if(x[i]!==y[i]&&++d>1)return false;return d===1};
+  const hit=tenders.filter(t=>{
+    const b=String(_cNum(t.c)||"").trim().toUpperCase();
+    if(!one(a,b))return false;
+    const tp=t.p>0?_tPriceUnit(t):null;
+    return tp>0&&Math.abs(tp-up)/tp<=0.015;
+  });
+  return hit.length===1?hit[0]:null;
 }
 function lotLinkUI(){
   const names=Object.keys(purchaseLots||{});
