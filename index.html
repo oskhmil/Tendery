@@ -276,7 +276,7 @@ const GDRIVE_T = "https://docs.google.com/spreadsheets/d/1gd8kH1DktGNZfX-XrjdaSl
 const GDRIVE_F6 = "https://docs.google.com/spreadsheets/d/1jq194kTuTJYyoqEagAI23dOPABtxefHY/export?format=xlsx";
 // Single source of truth for app version. Bump this on every release —
 // footer, CACHE_KEY and the update-checker all derive from it.
-const APP_VERSION = 138;
+const APP_VERSION = 139;
 const CACHE_KEY = "tendertrack_v"+APP_VERSION;
 // Stable key for user-configured data (VEN, manual orders, pending, qty overrides).
 // NOT tied to version — survives all code updates.
@@ -312,6 +312,33 @@ function lotMatch(on){try{localStorage.setItem("tendertrack_lotmatch",on?"1":"0"
 // Повертає Map(тендер → кількість) або null, якщо партій нема чи вони покривають
 // не весь обсяг закупівлі — часткову картину не використовуємо, щоб не змішувати
 // факт із каскадом і не отримати цифри, яких не пояснити.
+// Темп вибірки, од/міс — за ПОТОЧНИМ договором, а не за всіма закупками препарату: накладні
+// старих договорів не мають прискорювати новий. Поточний = діє і ще не вибраний. Кілька
+// поточних — темпи додаються. По поточному ще нічого не заходило — беремо договори картки,
+// по яких заходило (інакше прогнозу не буде зовсім). Менше місяця рахуємо як місяць.
+// Дата договору для темпу: «від 11.11.26», «від 13 11 2026», «від 01,05 2026», «від «03» грудня 2025».
+function _conStart(c){
+  const s=String(c||"").toLowerCase();
+  let m=s.match(/від\s*(\d{1,2})\s*[.,\/\s]\s*(\d{1,2})\s*[.,\/\s]\s*(\d{4}|\d{2})(?!\d)/),y,mo,d;
+  if(m){d=+m[1];mo=+m[2];y=+m[3]}
+  else if(m=s.match(/від\s*[«"“]?\s*(\d{1,2})\s*[»"”]?\s*([а-яіїєґ]{4,})\s*(\d{4})/)){
+    d=+m[1];y=+m[3];mo=["січ","лют","берез","квіт","трав","черв","лип","серп","верес","жовт","листоп","груд"].findIndex(x=>m[2].startsWith(x))+1;
+  }else return null;
+  if(y<100)y+=2000;
+  return mo>=1&&mo<=12&&d>=1&&d<=31?new Date(y,mo-1,d).getTime():null;
+}
+function contractRate(ts,total){
+  // Початок — дата договору або перший прихід по ньому, що раніше: у листі трапляються
+  // описки в році («№8826 від 17.12.26» при приходах з початку року).
+  const mon=t=>{const a=[_conStart(t.c),t.fts].filter(x=>x>0);if(!a.length)return 3;return Math.max(1,(Date.now()-Math.min(...a))/(1e3*60*60*24*30.44))};
+  if(ts.length&&ts.every(t=>typeof t.consumed==="number")){
+    const got=ts.filter(t=>t.consumed>0);
+    const cur=got.filter(t=>!agrExpired(t.c)&&t.cq-t.consumed>0);
+    const use=cur.length?cur:got;
+    if(use.length)return use.reduce((s,t)=>s+t.consumed/mon(t),0);
+  }
+  return total>0&&ts.length?total/Math.max(...ts.map(mon)):0;
+}
 function lotConsumption(p,tenders){
   if(!LOT_MATCH_ON)return null;
   const lots=purchaseLots[p.name];
@@ -321,6 +348,7 @@ function lotConsumption(p,tenders){
     const t=lotTender(l,tenders);
     if(!t)continue;
     m.set(t,(m.get(t)||0)+(l.qty||0));
+    if(l.ts>0&&!(t.fts<=l.ts))t.fts=l.ts; // перший прихід по договору — для темпу
     matched+=l.qty||0;
   }
   if(!m.size)return null;
@@ -897,8 +925,26 @@ render();
 }
 
 // ═══════ CACHE ═══════
+// Партії накладних — найбільша частина кешу, а в браузера ліміт ~5 млн символів.
+// Зберігаємо масивами: склад — номером у списку, спільний початок назви документа — «~».
+const _DOC_PFX="Надходження товарів і послуг ";
+function packLots(L){
+  const W=[],wi=new Map(),o={};
+  for(const n of Object.keys(L||{}))o[n]=L[n].map(l=>{
+    let w=-1;if(l.wh!=null){if(!wi.has(l.wh)){wi.set(l.wh,W.length);W.push(l.wh)}w=wi.get(l.wh)}
+    const d=String(l.doc==null?"":l.doc);
+    return[d.startsWith(_DOC_PFX)?"~"+d.slice(_DOC_PFX.length):d,l.ts,l.num,l.cdate,l.pid,l.qty,l.sum,w];
+  });
+  return{_packed:1,W,L:o};
+}
+function unpackLots(x){
+  if(!x||!x._packed)return x;
+  const o={};
+  for(const n of Object.keys(x.L))o[n]=x.L[n].map(a=>({doc:a[0].charAt(0)==="~"?_DOC_PFX+a[0].slice(1):a[0],ts:a[1],num:a[2],cdate:a[3],pid:a[4],qty:a[5],sum:a[6],wh:a[7]<0?null:x.W[a[7]]}));
+  return o;
+}
 function saveCache(){
-const payload={data:allData,tenders:allTenders,purchases:parsedPurchases,purchasesByWH:purchasesByWH,purchasesLastBuy:purchasesLastBuy,purchasesMonthly:purchasesMonthly,purchaseLots:purchaseLots,f6:f6Months,f6ts:f6LastUpdated?f6LastUpdated.getTime():null,ts:Date.now()};
+const payload={data:allData,tenders:allTenders,purchases:parsedPurchases,purchasesByWH:purchasesByWH,purchasesLastBuy:purchasesLastBuy,purchasesMonthly:purchasesMonthly,purchaseLots:packLots(purchaseLots),f6:f6Months,f6ts:f6LastUpdated?f6LastUpdated.getTime():null,ts:Date.now()};
 try{localStorage.setItem(CACHE_KEY,JSON.stringify(payload))}catch(e){
 console.warn("Cache full, saving without purchases",e);
 try{localStorage.setItem(CACHE_KEY,JSON.stringify({data:allData,tenders:allTenders,f6:f6Months,f6ts:payload.f6ts,ts:Date.now()}))}catch{}
@@ -909,6 +955,7 @@ try{
 const r=localStorage.getItem(CACHE_KEY);if(!r)return null;
 const d=JSON.parse(r);
 if(!d)return null;
+d.purchaseLots=unpackLots(d.purchaseLots);
 // Revive dates in f6
 if(Array.isArray(d.f6)){
 d.f6.forEach(m=>{
@@ -959,6 +1006,7 @@ const drugs={};
 purchasesByWH={};purchasesLastBuy={};purchaseLots={};
 purchasesMonthly={};
 let currentWH=null,curMonthlyDrug=null;
+const hasWHGroup=rows.slice(0,14).some(r=>r&&r.some(v=>/^склад\s*\/\s*комісіонер/.test(norm(v))));
 const reDocDate=/від\s+(\d{1,2})\.(\d{1,2})\.(\d{4})/;
 const rePid=/^UA-\d{4}-\d{2}-\d{2}-\d+/i;
 const reDate=/^(\d{1,2})\.(\d{1,2})\.(\d{4})$/;
@@ -993,8 +1041,13 @@ if(a.startsWith("Надходження")){ // document row under current drug: 
   }
   continue;
 }
-if(!d&&!f){ if(String(a).toLowerCase().includes("склад"))currentWH=a; curMonthlyDrug=null; continue; } // grouping header; track warehouse
-if(d&&f&&g&&typeof g==="number"){
+// Рядок-група. Склад — найглибша група перед товаром, тому беремо будь-який такий заголовок,
+// якщо звіт згрупований по складу: «Шиц Ірина(ЛДЦ СИХІВ)» чи «Вітів Андрій(Вироби…)» не мають
+// слова «склад», і їхні приходи приписувались попередньому складу.
+if(!d&&!f){ if(hasWHGroup||String(a).toLowerCase().includes("склад"))currentWH=a; curMonthlyDrug=null; continue; }
+// Серія НЕ обов'язкова: у виробів і харчування її часто немає. Раніше такі рядки мовчки
+// пропускались разом з накладними. Ознака товару — одиниця виміру + кількість.
+if(f&&g&&typeof g==="number"){
 if(!drugs[a])drugs[a]={unit:String(f),qty:0,sum:0};
 drugs[a].qty+=g||0;drugs[a].sum+=(typeof h==="number"?h:0);
 if(currentWH){if(!purchasesByWH[currentWH])purchasesByWH[currentWH]={};purchasesByWH[currentWH][a]=(purchasesByWH[currentWH][a]||0)+(g||0)}
@@ -1352,8 +1405,13 @@ const _DEV_COLOR=/^(SINI|SINIA|SINIE|ZELENI|ZELENA|ZELENE|ROSHEVI|ROSHEVA|ROSHEV
 // Certofix Duo 720 → «Duo 720», а не «Mono Paed» чи «Trio 720»; Вазофікс → Vasofix, а не Introcan.
 // Лише звуження: якщо збігів немає — кандидати не змінюються.
 // Тільки для виробів: на ліках розрізняльні слова (таблетки/ампули/пачка) дають хибні звуження.
-const DEV_RE=/^(КАНЮЛ|КАТЕТЕР|НАБІР|НАБОР|КРАН|КРАНИК|ПОМП|ЕЛАСТОМЕРН)/;
+const DEV_RE=/^(КАНЮЛ|КАТЕТЕР|НАБІР|НАБОР|КРАН|КРАНИК|ПОМП|ЕЛАСТОМЕРН|КАЛОПР)/;
 function isDeviceName(s){return DEV_RE.test(String(s||"").toUpperCase().replace(/^[^А-ЯІЇЄҐA-Z]+/,""))}
+// Артикул виробника на ПОЧАТКУ назви в угоді: «13985 калоприймач…», «1693Калопр…», «SNS90502 Паста…».
+// Це точний ідентифікатор: 13985 і 13986 різняться лише фланцем і мають однакову ціну.
+function tenderArticle(s){const m=String(s||"").toUpperCase().match(/^\s*(\d{4,6}|[A-Z]{1,4}\d[A-Z0-9]{3,})(?![A-Z0-9])/)||String(s||"").toUpperCase().match(/^\s*КАЛОПРИЙМАЧ\s+(\d{4,6})/);return m?m[1]:null}
+// Артикули в назві 1С — цілі слова, де б вони не стояли: «Калоприймач 13985 Alterna, №30».
+function nameArticles(s){return new Set([...String(s||"").toUpperCase().matchAll(/(?<![A-ZА-ЯІЇЄҐ0-9.,№])(\d{4,6}|[A-Z]{1,4}\d[A-Z0-9]{3,})(?![A-ZА-ЯІЇЄҐ0-9]|[.,]\d|\s*(?:МГ|МЛ|МКГ|МО|ОД|IU|Г|%)(?![A-ZА-ЯІЇЄҐ]))/g)].map(m=>m[1]))}
 function devModelPref(pName,matched,tenders){
   if(!matched.length||!isDeviceName(pName))return matched;
   const pw=_devWords(pName);
@@ -1426,8 +1484,19 @@ let _forced=null;
 const _lk=links[p.name];
 if(_lk){const fi=[];for(let i=0;i<tenders.length;i++){const t2=tenders[i];if(t2.supplier===_lk.s&&(t2.contract||"")===(_lk.c||"")&&norm(t2.commercial).slice(0,80)===_lk.cn)fi.push(i)}if(fi.length)_forced=fi;}
 let matched=_forced||bm;
-const pPk=extractPkStrict(p.name);
+// Артикул вирішує: якщо він є і в 1С, і в угоді — беремо саме цю позицію (договір далі
+// визначить номер у накладній). Якщо артикули з обох боків різні — це інший виріб.
+let _byArt=false;
 if(!_forced){
+  const _pa=nameArticles(p.name);
+  if(_pa.size){
+    const _am=[];for(let i=0;i<tenders.length;i++){const ta=tenderArticle(tenders[i].commercial);if(ta&&_pa.has(ta))_am.push(i)}
+    if(_am.length){matched=_am;_byArt=true}
+    else matched=matched.filter(i=>!tenderArticle(tenders[i].commercial));
+  }
+}
+const pPk=extractPkStrict(p.name);
+if(!_forced&&!_byArt){
 // Виробник, названий у самій закупці ("… №10 Здор.", "… БХФЗ."), обирає угоду того ж
 // виробника серед кандидатів. Це ПЕРЕВАГА, а не блокування: якщо жодна угода не збігається
 // з виробником — поведінка не змінюється.
@@ -1485,15 +1554,38 @@ if(LOT_MATCH_ON){
       if(!pt.length||!tt.length||!tokMatch(pt.slice(0,1),tt.slice(0,1)))continue;
       if(!dosesOk(pDC,getDosesCanon(t.commercial)))continue;
       if(!gaugeOk(pGa,getGauge(t.commercial)))continue;
+      if(tenderArticle(t.commercial)&&nameArticles(p.name).size)continue; // артикул інший
       if(!formsOk(pF,getForm(t.commercial)))continue;
       _r.push(i);
+    }
+    // Вироби з артикулом в угоді, а в 1С артикула немає або він з опискою (SNS12B100 / SNS128100):
+    // у названому договорі рівно одна позиція з такою ж ціною (±1%), і назва теж схожа
+    // найбільше саме на неї. Якщо ціна вказує на одну позицію, а назва на іншу — не чіпаємо.
+    if(!_r.length){
+      // Ціну беремо лише з накладних цього договору: старі приходи мали іншу ціну.
+      const _priceIn=i=>{const cn=_cNum(tenders[i].contract);const _lp=_ls.filter(l=>l.qty>0&&l.sum>0&&(_numEq(cn,l.num)||_numEqLoose(cn,l.num)));const q=_lp.reduce((s,l)=>s+l.qty,0);return q?_lp.reduce((s,l)=>s+l.sum,0)/q:0};
+      if(isDeviceName(p.name)||/^\s*(ПАСТ|СПРЕЙ|ПОРОШОК|АБСОРБУ|УРОСТ)/i.test(p.name)){
+        const _st=s=>new Set([..._devWords(s)].filter(w=>w.length>=4&&!/\d/.test(w)).map(w=>w.slice(0,6)));
+        const _pw=_st(p.name),_c=[];
+        for(let i=0;i<tenders.length;i++){
+          const t=tenders[i];if(!_hasNum(i)||!tenderArticle(t.commercial))continue;
+          let n=0;_st(t.commercial.replace(/^\s*(\d{4,6}|[A-Za-z]{1,4}\d[A-Za-z0-9]+)/," ")).forEach(w=>{if(_pw.has(w))n++});
+          if(n)_c.push({i,n,pr:t.price>0&&Math.abs(t.price-_priceIn(i))/t.price<=0.01});
+        }
+        const _mx=Math.max(0,..._c.map(x=>x.n)),_h=_c.filter(x=>x.pr);
+        if(_h.length===1&&_h[0].n===_mx)_r.push(_h[0].i);
+      }
     }
     if(_r.length)matched=_r;
   }
 }
 }
 const pu=p.unit.toLowerCase().trim().replace(/\.+$/,"");
-let allTI=matched.map(i=>{const t=tenders[i];let tu=(t.unit||"").toLowerCase().trim().replace(/\.+$/,""),tuC=tu;const inn=tu.match(/\((\w+)\)/);if(inn)tuC=inn[1];let cq=t.qty,pk=1;if(SINGLE_U.has(pu)&&PACK_U.has(tuC)&&!T_SINGLE.has(tuC)){const pkP=extractPk(p.name),pkT=extractPk(t.commercial);if(pkP>1)pk=pkP;else if(pkT>1)pk=pkT;if(pk>1000)pk=1;if(pk>1)cq=t.qty*pk}return{s:t.supplier,c:t.contract,cn:t.commercial.slice(0,200),mn:t.mnn.slice(0,100),tu:t.unit,tq:t.qty,cq,pk,p:t.price}});
+let allTI=matched.map(i=>{const t=tenders[i];let tu=(t.unit||"").toLowerCase().trim().replace(/\.+$/,""),tuC=tu;const inn=tu.match(/\((\w+)\)/);if(inn)tuC=inn[1];let cq=t.qty,pk=1;if(SINGLE_U.has(pu)&&PACK_U.has(tuC)&&!T_SINGLE.has(tuC)){const pkP=extractPk(p.name),pkT=extractPk(t.commercial);if(pkP>1)pk=pkP;else if(pkT>1)pk=pkT;if(pk>1000)pk=1;
+// Вироби за артикулом: у 1С «шт» буває і штукою, і цілою пачкою (№30 по 2550 грн/«шт»).
+// Вирішує ціна в накладних: ближча до ціни пачки — перерахунку немає.
+if(_byArt&&pk>1&&t.price>0){const _l=(purchaseLots[p.name]||[]).filter(l=>l.qty>0&&l.sum>0);if(_l.length){const _up=_l.reduce((s,l)=>s+l.sum,0)/_l.reduce((s,l)=>s+l.qty,0);if(Math.abs(Math.log(_up/t.price))<Math.abs(Math.log(_up*pk/t.price)))pk=1}}
+if(pk>1)cq=t.qty*pk}return{s:t.supplier,c:t.contract,cn:t.commercial.slice(0,200),mn:t.mnn.slice(0,100),tu:t.unit,tq:t.qty,cq,pk,p:t.price}});
 // Строго за номером договору: якщо КОЖНА партія має номер у накладній і жоден не збігся
 // з угодами-кандидатами — це закупівля поза цими угодами (старий договір, інший тендер).
 // Раніше її все одно списувало каскадом на схожу позицію: свіжий Форамед №022 показував
@@ -1646,7 +1738,7 @@ const spct=stq>0?Math.round(supQty/stq*1000)/10:0;
 const sNow=new Date();let sEarliest=[9999,1,1];supTenders.forEach(t=>{const dd=cDate(t.c);if(dd[0]<sEarliest[0]||(dd[0]===sEarliest[0]&&(dd[1]<sEarliest[1]||(dd[1]===sEarliest[1]&&dd[2]<sEarliest[2]))))sEarliest=dd});
 const scs=sEarliest[0]<9999?new Date(sEarliest[0],sEarliest[1]-1,sEarliest[2]):null;
 const sme=scs?Math.max(1,Math.round((sNow-scs)/(1e3*60*60*24*30.44)*10)/10):3;
-const smr=supQty>0?supQty/sme:0;const sml=stq>0?(smr>0?Math.round(srem/smr*10)/10:999):0;
+const smr=supQty>0?contractRate(supTenders,supQty):0;const sml=stq>0?(smr>0?Math.round(srem/smr*10)/10:999):0;
 let sdu=p.unit,sdpq=supQty,sdtq=stq,sdrem=srem;
 if(supTenders.length&&supTenders[0].pk>1){const pk=supTenders[0].pk;sdu=supTenders[0].tu;sdpq=Math.round(supQty/pk*100)/100;sdtq=supTenders.reduce((ss,t)=>ss+t.tq,0);sdrem=Math.round(srem/pk*100)/100}
 results.push({n:p.name,u:p.unit,du:sdu,pq:supQty,dpq:sdpq,ps:0,t:supTenders,tq:stq,dtq:sdtq,rem:srem,drem:sdrem,pct:spct,ml:sml,multi:uSup,allM:allTI,chosen:ovEntry,alloc:effective,allocAuto:allocAuto,allocSrc:allocSrc,
@@ -1669,7 +1761,7 @@ const rem=tq>0?tq-consumed:0,pct=tq>0?Math.round(consumed/tq*1000)/10:0;
 const now=new Date();let earliest=[9999,1,1];tInfo.forEach(t=>{const d=cDate(t.c);if(d[0]<earliest[0]||(d[0]===earliest[0]&&(d[1]<earliest[1]||(d[1]===earliest[1]&&d[2]<earliest[2]))))earliest=d});
 const cs=earliest[0]<9999?new Date(earliest[0],earliest[1]-1,earliest[2]):null;
 const me=cs?Math.max(1,Math.round((now-cs)/(1e3*60*60*24*30.44)*10)/10):3;
-const mr=p.qty>0?p.qty/me:0;const ml=tq>0?(mr>0?Math.round(rem/mr*10)/10:999):0;
+const mr=consumed>0?contractRate(tInfo,consumed):0;const ml=tq>0?(mr>0?Math.round(rem/mr*10)/10:999):0;
 let du=p.unit,dpq=consumed,dtq=tq,drem=rem;
 if(tInfo.length&&tInfo[0].pk>1){const pk=tInfo[0].pk;du=tInfo[0].tu;dpq=Math.round(consumed/pk*100)/100;dtq=tInfo.reduce((s,t)=>s+t.tq,0);drem=Math.round(rem/pk*100)/100}
 results.push({n:p.name,u:p.unit,du,pq:consumed,dpq,ps:p.sum,t:tInfo,tq,dtq,rem,drem,pct,ml,multi:isMulti?uSup:null,allM:isMulti?allTI:null,chosen:isMulti?(_ovGet(ov,p.name)||null):null,alloc:null});
