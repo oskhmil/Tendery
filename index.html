@@ -276,7 +276,7 @@ const GDRIVE_T = "https://docs.google.com/spreadsheets/d/1gd8kH1DktGNZfX-XrjdaSl
 const GDRIVE_F6 = "https://docs.google.com/spreadsheets/d/1jq194kTuTJYyoqEagAI23dOPABtxefHY/export?format=xlsx";
 // Single source of truth for app version. Bump this on every release —
 // footer, CACHE_KEY and the update-checker all derive from it.
-const APP_VERSION = 139;
+const APP_VERSION = 140;
 const CACHE_KEY = "tendertrack_v"+APP_VERSION;
 // Stable key for user-configured data (VEN, manual orders, pending, qty overrides).
 // NOT tied to version — survives all code updates.
@@ -292,6 +292,7 @@ let _syncEnabled = true;     // можна вимкнути кнопкою
 
 // ═══════ STATE ═══════
 let allData=[], allTenders=[], overrides={};
+let purchCheck=null;       // звірка «Закуплено» з рядком «Разом» у 1С + період файлу
 let purchasesLastBuy={};   // {назва закупки: timestamp останньої накладної}
 let currentView="monitor", searchMode="name", currentSearch="", pinnedSearch="";
 let currentFilter="all", currentSort="status";
@@ -944,10 +945,10 @@ function unpackLots(x){
   return o;
 }
 function saveCache(){
-const payload={data:allData,tenders:allTenders,purchases:parsedPurchases,purchasesByWH:purchasesByWH,purchasesLastBuy:purchasesLastBuy,purchasesMonthly:purchasesMonthly,purchaseLots:packLots(purchaseLots),f6:f6Months,f6ts:f6LastUpdated?f6LastUpdated.getTime():null,ts:Date.now()};
+const payload={data:allData,tenders:allTenders,purchases:parsedPurchases,purchasesByWH:purchasesByWH,purchasesLastBuy:purchasesLastBuy,purchasesMonthly:purchasesMonthly,purchaseLots:packLots(purchaseLots),f6:f6Months,f6ts:f6LastUpdated?f6LastUpdated.getTime():null,purchCheck:purchCheck,ts:Date.now()};
 try{localStorage.setItem(CACHE_KEY,JSON.stringify(payload))}catch(e){
 console.warn("Cache full, saving without purchases",e);
-try{localStorage.setItem(CACHE_KEY,JSON.stringify({data:allData,tenders:allTenders,f6:f6Months,f6ts:payload.f6ts,ts:Date.now()}))}catch{}
+try{localStorage.setItem(CACHE_KEY,JSON.stringify({data:allData,tenders:allTenders,f6:f6Months,f6ts:payload.f6ts,purchCheck:purchCheck,ts:Date.now()}))}catch{}
 }
 }
 function loadCache(){
@@ -972,6 +973,25 @@ return d;
 }catch{return null}
 }
 
+// Рядок «дані до …» і попередження, якщо зчитано не все. Показуємо в Моніторингу й Угодах.
+function purchCheckHTML(){
+  const c=purchCheck;if(!c)return"";
+  const n=v=>Math.round(v).toLocaleString("uk-UA");
+  let age=null;const m=String(c.to||"").match(/^(\d{1,2})\.(\d{1,2})\.(\d{4})$/);
+  if(m)age=Math.floor((Date.now()-new Date(+m[3],+m[2]-1,+m[1]))/864e5);
+  const dt=c.to||(c.lastDoc?new Date(c.lastDoc).toLocaleDateString("uk-UA",{timeZone:"UTC"}):null);
+  // Допуск 1 грн — лише на округлення копійок
+  const dR=c.total!=null?c.total-c.read:null,dL=c.read-c.lots;
+  const badR=dR!=null&&Math.abs(dR)>1,badL=Math.abs(dL)>1;
+  let h=`<div style="text-align:center;font-size:10px;color:var(--muted);margin-bottom:8px">`;
+  if(dt)h+=`Закуплено: дані до <strong style="color:${age>7?"#fbbf24":"var(--text)"}">${esc(dt)}</strong>${age>7?` (${age} дн. тому)`:""}`;
+  if(c.total==null)h+=` · звірка неможлива: у файлі немає рядка «Разом»`;
+  else if(!badR&&!badL)h+=` · <span style="color:var(--green)">✓ сума збігається з 1С</span>`;
+  h+=`</div>`;
+  if(badR)h+=`<div style="margin-bottom:8px;padding:8px 10px;background:rgba(239,68,68,.12);border:1px solid var(--danger);border-radius:8px;font-size:12px;color:#fca5a5">⚠️ Закупівлі не сходяться з 1С. Разом у файлі: <strong>${n(c.total)} грн</strong>, застосунок зчитав: <strong>${n(c.read)} грн</strong>. ${dR>0?"Не зчитано":"Зайве"}: <strong>${n(Math.abs(dR))} грн</strong>. «Вибрано» може бути неповним.</div>`;
+  if(badL)h+=`<div style="margin-bottom:8px;padding:8px 10px;background:rgba(239,68,68,.12);border:1px solid var(--danger);border-radius:8px;font-size:12px;color:#fca5a5">⚠️ Накладні не сходяться з товарами на <strong>${n(Math.abs(dL))} грн</strong>. Розподіл по договорах може бути неточним.</div>`;
+  return h;
+}
 // ═══════ XLSX PARSING ═══════
 const DOSE_FIXES=[
 {match:/ОКТРЕОТИД/i,from:"10мг/мл",to:"0,1мг/мл"},
@@ -1003,6 +1023,7 @@ let hasNumericQty=false;
 for(let i=10;i<Math.min(rows.length,40);i++){const r=rows[i];if(r&&typeof r[COL.qty]==="number")hasNumericQty=true;}
 if(!hasNumericQty)throw new Error("Файл закупівель: не знайдено числових даних у колонці кількості. Можливо формат файлу змінився.");
 const drugs={};
+purchCheck=null;let _tot=null,_lastDoc=0;
 purchasesByWH={};purchasesLastBuy={};purchaseLots={};
 purchasesMonthly={};
 let currentWH=null,curMonthlyDrug=null;
@@ -1031,6 +1052,7 @@ if(a.startsWith("Надходження")){ // document row under current drug: 
   // Дата останнього надходження по препарату — нею датуємо момент, коли угода добралась
   // до 100% (останнє надходження її й закрило). Використовується для сортування «Свіжі».
   const ts=m?Date.UTC(+m[3],+m[2]-1,+m[1]):null;
+  if(ts>_lastDoc)_lastDoc=ts;
   if(ts!=null&&curMonthlyDrug){if(!(purchasesLastBuy[curMonthlyDrug]>=ts))purchasesLastBuy[curMonthlyDrug]=ts;}
   // Партія: кількість і сума цього приходу разом з реквізитами угоди
   if(curMonthlyDrug&&typeof g==="number"){
@@ -1041,6 +1063,8 @@ if(a.startsWith("Надходження")){ // document row under current drug: 
   }
   continue;
 }
+// Підсумок 1С — контрольна сума для звірки, не група
+if(/^разом$/i.test(a)){if(typeof h==="number")_tot={sum:h,qty:typeof g==="number"?g:null};curMonthlyDrug=null;continue}
 // Рядок-група. Склад — найглибша група перед товаром, тому беремо будь-який такий заголовок,
 // якщо звіт згрупований по складу: «Шиц Ірина(ЛДЦ СИХІВ)» чи «Вітів Андрій(Вироби…)» не мають
 // слова «склад», і їхні приходи приписувались попередньому складу.
@@ -1055,6 +1079,12 @@ curMonthlyDrug=a;
 }else curMonthlyDrug=null;
 }
 if(!Object.keys(drugs).length)throw new Error("Файл закупівель: не знайдено жодного препарату. Перевірте формат файлу.");
+{ // Звірка: скільки грошей зчитано проти «Разом» у 1С; окремо — чи дійшли до накладних.
+  let rd=0,lt=0;for(const k in drugs)rd+=drugs[k].sum;
+  for(const k in purchaseLots)for(const l of purchaseLots[k])lt+=l.sum||0;
+  let per=null;for(const r of rows.slice(0,10))for(const v of r||[]){const m=String(v==null?"":v).match(/Період:\s*([\d.]+)\s*-\s*([\d.]+)/i);if(m&&!per)per=[m[1],m[2]]}
+  purchCheck={total:_tot?_tot.sum:null,read:rd,lots:lt,from:per?per[0]:null,to:per?per[1]:null,lastDoc:_lastDoc||null};
+}
 return Object.entries(drugs).sort((a,b)=>a[0].localeCompare(b[0],"uk"))
 .map(([name,d])=>({name,unit:d.unit,qty:Math.round(d.qty*100)/100,sum:Math.round(d.sum*100)/100}));
 }
@@ -1785,7 +1815,7 @@ function multiMatch(text,words){const t=text.toLowerCase();return words.every(w=
 
 // ═══════ LOAD ═══════
 async function loadFromDrive(isRefresh){
-if(!isRefresh){const c=loadCache();if(c){allData=c.data;allTenders=c.tenders;lastUpdated=c.ts?new Date(c.ts):null;if(c.purchases)parsedPurchases=c.purchases;if(c.purchasesByWH)purchasesByWH=c.purchasesByWH;if(c.purchasesMonthly)purchasesMonthly=c.purchasesMonthly;if(c.purchasesLastBuy)purchasesLastBuy=c.purchasesLastBuy;purchaseLots=c.purchaseLots||{};showMain();fetchDriveBackground();return}}
+if(!isRefresh){const c=loadCache();if(c){allData=c.data;allTenders=c.tenders;purchCheck=c.purchCheck||null;lastUpdated=c.ts?new Date(c.ts):null;if(c.purchases)parsedPurchases=c.purchases;if(c.purchasesByWH)purchasesByWH=c.purchasesByWH;if(c.purchasesMonthly)purchasesMonthly=c.purchasesMonthly;if(c.purchasesLastBuy)purchasesLastBuy=c.purchasesLastBuy;purchaseLots=c.purchaseLots||{};showMain();fetchDriveBackground();return}}
 showLoader(isRefresh?"Оновлюємо актуальні дані...":"Завантажуємо актуальні дані...");
 await fetchDriveBackground(true);
 }
@@ -2174,6 +2204,7 @@ h+=`<div class="stat-card${(k==='all'?(showAllCards&&currentFilter==='all'):curr
 }
 h+='</div>';
 if(lastUpdated)h+=`<div style="text-align:center;font-size:10px;color:var(--muted);margin-bottom:8px">Оновлено: ${lastUpdated.toLocaleString("uk-UA",{day:"2-digit",month:"2-digit",year:"numeric",hour:"2-digit",minute:"2-digit"})}</div>`;
+h+=purchCheckHTML();
 h+='<div style="text-align:center;margin-bottom:8px"><button class="exp-btn" style="background:rgba(139,92,246,.15);border-color:#8b5cf6;color:#c4b5fd;padding:6px 14px;font-weight:600" onclick="openSupplierReport()">📊 Звіт по постачальниках</button></div>';
 h+='<div class="export-row"><span style="color:var(--muted)">Експорт:</span>';
 h+='<button class="exp-btn" style="color:var(--danger)" onclick="exportItems([\'exhausted\'])">Вибрано</button>';
@@ -2366,7 +2397,7 @@ const bySup={};arr.forEach(a=>{(bySup[a.supplier]=bySup[a.supplier]||[]).push(a)
 const sups=Object.keys(bySup).sort((x,y)=>x.localeCompare(y,"uk"));
 window._agrSups=sups;window._agrList=[];
 const autoOpen=!!q; // під час пошуку постачальники зі збігами розгорнуті
-let h=`<div style="font-size:12px;color:var(--muted);margin-bottom:8px">${sups.length} постачальників · ${arr.length} угод · активних ${arr.filter(a=>!a.inactive).length}</div>`;
+let h=purchCheckHTML()+`<div style="font-size:12px;color:var(--muted);margin-bottom:8px">${sups.length} постачальників · ${arr.length} угод · активних ${arr.filter(a=>!a.inactive).length}</div>`;
 sups.forEach((sup,si)=>{
 const list=bySup[sup].slice().sort((x,y)=>(x.inactive-y.inactive)||(()=>{const da=cDate(x.contract),db=cDate(y.contract);return db[0]-da[0]||db[1]-da[1]||db[2]-da[2]})());
 const act=list.filter(a=>!a.inactive).length;
@@ -5483,7 +5514,7 @@ function showUpdateBanner(remoteV){
 (function(){
 const c=loadCache();
 if(c){
-allData=c.data||[];allTenders=c.tenders||[];purchasesLastBuy=c.purchasesLastBuy||{};purchaseLots=c.purchaseLots||{};_fimCache=new Map();
+allData=c.data||[];allTenders=c.tenders||[];purchCheck=c.purchCheck||null;purchasesLastBuy=c.purchasesLastBuy||{};purchaseLots=c.purchaseLots||{};_fimCache=new Map();
 lastUpdated=c.ts?new Date(c.ts):null;
 if(c.purchases)parsedPurchases=c.purchases;
 if(c.purchasesByWH)purchasesByWH=c.purchasesByWH;if(c.purchasesMonthly)purchasesMonthly=c.purchasesMonthly;
